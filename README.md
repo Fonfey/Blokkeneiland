@@ -17,3 +17,18 @@ Bij elke push naar `main` bouwt GitHub Actions de app op een Mac in de cloud, zo
 Laat het `.ipa`-bestand ondertekenen door je installatiedienst en installeer het via de link op elke iPad.
 
 Het project wordt gegenereerd met [XcodeGen](https://github.com/yonaskolb/XcodeGen) uit `project.yml`. Lokaal op een Mac: `brew install xcodegen && xcodegen generate && open Blokkeneiland.xcodeproj`.
+
+## Automatisch ondertekenen (provisioning)
+Zet in de repo onder **Settings → Secrets and variables → Actions → New repository secret** deze drie secrets:
+
+| Naam | Inhoud |
+|---|---|
+| `P12_BASE64` | je certificaat (`.p12`) als base64-tekst |
+| `P12_PASSWORD` | het wachtwoord van de `.p12` (leeg laten mag niet; gebruik een spatie-vrij wachtwoord) |
+| `PROVISION_PROFILE_BASE64` | je provisioning-profiel (`.mobileprovision`) als base64-tekst |
+
+Base64 maken:
+- **Windows (PowerShell):** `[Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\pad\naar\cert.p12")) | Set-Clipboard`
+- **Mac (Terminal):** `base64 -i cert.p12 | pbcopy`
+
+Daarna bouwt elke push (of **Actions → Bouw iPad-app → Run workflow**) een ondertekend `Blokkeneiland.ipa`. De bundle-ID wordt automatisch aangepast aan je profiel. Alleen iPads waarvan de UDID in het profiel staat, kunnen de app installeren. Zonder secrets blijft het bestand onondertekend, zoals voorheen.

@@ -11,6 +11,8 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
+    env:
+      HAS_CERT: ${{ secrets.P12_BASE64 != '' && secrets.PROVISION_PROFILE_BASE64 != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -36,11 +38,64 @@ jobs:
             build 2>&1 | grep -E "error:|warning: unre|BUILD (SUCCEEDED|FAILED)|\*\*" || true
           test -d build/Build/Products/Release-iphoneos/Blokkeneiland.app
 
-      - name: IPA maken
+      - name: App klaarzetten
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/Blokkeneiland.app Payload/
-          zip -qry Blokkeneiland.ipa Payload
+
+      # Ondertekent alleen als de secrets P12_BASE64, P12_PASSWORD en PROVISION_PROFILE_BASE64 zijn ingesteld.
+      - name: Ondertekenen met certificaat en provisioning-profiel
+        if: env.HAS_CERT == 'true'
+        env:
+          P12_BASE64: ${{ secrets.P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.PROVISION_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          KC="$T/sign.keychain-db"
+          KCPW="$(uuidgen)"
+          printf '%s' "$P12_BASE64" | tr -d '\r\n ' | base64 --decode > "$T/cert.p12"
+          printf '%s' "$PROFILE_BASE64" | tr -d '\r\n ' | base64 --decode > "$T/profile.mobileprovision"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          security import "$T/cert.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          IDENTITY="$(security find-identity -v -p codesigning "$KC" | awk 'NR==1{print $2}')"
+          if [ -z "$IDENTITY" ]; then echo "::error::Geen geldig ondertekeningscertificaat gevonden in de .p12"; exit 1; fi
+          echo "Certificaat: $(security find-identity -v -p codesigning "$KC" | head -1)"
+
+          security cms -D -i "$T/profile.mobileprovision" > "$T/profile.plist"
+          /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "$T/profile.plist" > "$T/ent.plist"
+          echo "Profiel: $(/usr/libexec/PlistBuddy -c 'Print :Name' "$T/profile.plist"), geldig tot $(/usr/libexec/PlistBuddy -c 'Print :ExpirationDate' "$T/profile.plist")"
+          if /usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices' "$T/profile.plist" > "$T/dev.txt" 2>/dev/null; then
+            echo "Geregistreerde apparaten: $(grep -c -E '^ +[0-9A-Fa-f-]{20,}' "$T/dev.txt" || true)"
+          else
+            echo "Profiel zonder apparatenlijst (enterprise of App Store)"
+          fi
+
+          APP="Payload/Blokkeneiland.app"
+          APPID="$(/usr/libexec/PlistBuddy -c 'Print :application-identifier' "$T/ent.plist")"
+          TEAM="${APPID%%.*}"
+          PBID="${APPID#*.}"
+          BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          case "$PBID" in
+            "*") ;;                                   # wildcard: eigen bundle-ID houden
+            *"*") BID="${PBID%\*}blokkeneiland" ;;    # bijv. nl.voorbeeld.* -> nl.voorbeeld.blokkeneiland
+            *) BID="$PBID" ;;                         # vaste bundle-ID uit het profiel
+          esac
+          echo "Bundle-ID: $BID (team $TEAM)"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BID" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :application-identifier $TEAM.$BID" "$T/ent.plist"
+          cp "$T/profile.mobileprovision" "$APP/embedded.mobileprovision"
+          codesign --force --sign "$IDENTITY" --keychain "$KC" --entitlements "$T/ent.plist" --generate-entitlement-der "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          echo "SIGNED=true" >> "$GITHUB_ENV"
+
+      - name: IPA maken
+        run: zip -qry Blokkeneiland.ipa Payload
 
       - name: IPA bewaren als artifact
         uses: actions/upload-artifact@v4
@@ -53,5 +108,5 @@ jobs:
         with:
           tag_name: build-${{ github.run_number }}
           name: Blokkeneiland build ${{ github.run_number }}
-          body: Download Blokkeneiland.ipa en installeer via je installatiedienst.
+          body: ${{ env.SIGNED == 'true' && 'Ondertekend met jouw certificaat. Installeer direct op de iPads die in het provisioning-profiel staan.' || 'Niet ondertekend. Laat dit bestand ondertekenen door je installatiedienst.' }}
           files: Blokkeneiland.ipa
